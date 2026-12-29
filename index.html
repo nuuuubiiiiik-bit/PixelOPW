@@ -1,0 +1,642 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PixelOPW — 16k Place</title>
+<style>
+  * { box-sizing: border-box; user-select: none; }
+  body { margin: 0; overflow: hidden; background: #5a5a5a; color: #fff; font-family: system-ui, -apple-system, sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; touch-action: none; }
+  .hud-top {
+    position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+    background: rgba(20, 20, 20, 0.92); border: 1px solid #333; border-radius: 10px;
+    padding: 7px 14px; display: flex; gap: 12px; align-items: center; font-size: 13px;
+    white-space: nowrap; z-index: 10; box-shadow: 0 4px 16px rgba(0,0,0,0.35);
+  }
+  .hud-bottom {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: rgba(20, 20, 20, 0.95); border: 1px solid #333; border-radius: 12px;
+    padding: 10px; display: flex; gap: 6px; flex-wrap: wrap; max-width: 94vw; justify-content: center;
+    z-index: 10; box-shadow: 0 4px 16px rgba(0,0,0,0.35);
+  }
+  .swatch {
+    width: 30px; height: 30px; border-radius: 6px; border: 2px solid rgba(255,255,255,0.18);
+    cursor: pointer; transition: transform 0.08s;
+  }
+  .swatch.active { border-color: #fff; transform: scale(1.18); box-shadow: 0 0 10px rgba(255,255,255,0.55); }
+  .timer { font-weight: 700; color: #4ade80; min-width: 85px; text-align: center; }
+  .timer.wait { color: #f87171; }
+  .btn {
+    background: #2b2b2b; color: #fff; border: 1px solid #444; border-radius: 6px;
+    padding: 5px 10px; font-size: 12px; cursor: pointer; font-weight: 600;
+  }
+  .btn:hover { background: #3a3a3a; }
+  .btn.ok { background: #166534; border-color: #22c55e; }
+  .btn.admin { background: #581c87; border-color: #a855f7; }
+  .btn.eraser-on { background: #991b1b; border-color: #ef4444; }
+  .hint {
+    position: fixed; top: 54px; left: 50%; transform: translateX(-50%);
+    font-size: 12px; color: #e5e5e5; text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+    pointer-events: none; text-align: center;
+  }
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.68);
+    display: flex; align-items: center; justify-content: center; z-index: 100;
+  }
+  .modal-bg.hidden { display: none; }
+  .modal {
+    background: #1c1c1c; border: 1px solid #383838; border-radius: 14px;
+    padding: 20px; width: min(380px, 92vw); display: flex; flex-direction: column; gap: 12px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.6);
+  }
+  .modal h3 { margin: 0; font-size: 17px; }
+  .modal p { margin: 0; font-size: 13px; color: #bbb; line-height: 1.4; }
+  .modal input {
+    background: #111; border: 1px solid #444; border-radius: 8px; padding: 10px 12px;
+    color: #fff; font-size: 14px; outline: none; width: 100%;
+  }
+  .modal input:focus { border-color: #3b82f6; }
+  .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
+  .err { color: #f87171; font-size: 12px; min-height: 16px; }
+</style>
+</head>
+<body>
+
+<div class="hud-top">
+  <span id="coords">X: 8192, Y: 8192</span>
+  <span id="zoomLabel">Зум: 8x</span>
+  <span id="timer" class="timer">Загрузка...</span>
+  <button id="keyBtn" class="btn">Ввести ключ</button>
+  <button id="dailyBtn" class="btn admin" style="display:none">Код дня</button>
+  <button id="eraserBtn" class="btn" style="display:none">Ластик: ВЫКЛ</button>
+</div>
+<div class="hint" id="hintText">ЛКМ — поставить пиксель • ПКМ / Пробел+ЛКМ — двигать • Колёсико — зум</div>
+
+<canvas id="view"></canvas>
+<div class="hud-bottom" id="palette"></div>
+
+<div class="modal-bg hidden" id="keyModal">
+  <div class="modal">
+    <h3>Доступ к рисованию</h3>
+    <p>Просмотр холста открыт всем. Чтобы ставить пиксели, введи код дня (или мастер-ключ администратора):</p>
+    <input type="text" id="keyInput" placeholder="Вставь ключ..." autocomplete="off">
+    <div class="err" id="keyErr"></div>
+    <div class="modal-actions">
+      <button class="btn" id="closeModalBtn">Отмена</button>
+      <button class="btn ok" id="saveKeyBtn">Подтвердить</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const SUPABASE_URL = 'https://' + 'adlsqxuloxyckspuuxmq' + '.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_q7t9bEqvOXJ2phaZb_AguQ_coo-oxmB';
+const SDK_SRC = 'https://' + 'cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
+
+let sb = null;
+const WORLD_SIZE = 16384;
+const CHUNK_SIZE = 256;
+const CHUNKS_PER_SIDE = WORLD_SIZE / CHUNK_SIZE;
+const MIP_SIZE = 1024;
+const MIP_SCALE = WORLD_SIZE / MIP_SIZE;
+const COOLDOWN_MS = 1000;
+const MAX_CACHED_CHUNKS = 140;
+
+const PALETTE = [
+  '#FFFFFF', '#E4E4E4', '#888888', '#222222',
+  '#FFA7D1', '#E50000', '#E59500', '#E5D900',
+  '#02BE01', '#00D3DD', '#0083C7', '#0000EA',
+  '#CF6EE4', '#820080', '#6D482F', '#000000'
+];
+
+const canvas = document.getElementById('view');
+const ctx = canvas.getContext('2d', { alpha: false });
+const coordsEl = document.getElementById('coords');
+const zoomEl = document.getElementById('zoomLabel');
+const timerEl = document.getElementById('timer');
+const paletteEl = document.getElementById('palette');
+const keyBtn = document.getElementById('keyBtn');
+const dailyBtn = document.getElementById('dailyBtn');
+const eraserBtn = document.getElementById('eraserBtn');
+const hintText = document.getElementById('hintText');
+const keyModal = document.getElementById('keyModal');
+const keyInput = document.getElementById('keyInput');
+const keyErr = document.getElementById('keyErr');
+
+let clientId = localStorage.getItem('pixelopw_cid');
+if (!clientId) {
+  clientId = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now());
+  localStorage.setItem('pixelopw_cid', clientId);
+}
+
+const hash = new URLSearchParams(location.hash.slice(1));
+let savedKey = hash.get('key') || localStorage.getItem('pixelopw_key') || '';
+let hasAccess = false;
+let isAdmin = false;
+let dailyCode = '';
+let eraserMode = false;
+let eraseStart = null;
+
+let selectedColor = 5;
+let cooldownUntil = 0;
+
+let camX = Math.max(0, Math.min(WORLD_SIZE, Number(hash.get('x')) || 8192));
+let camY = Math.max(0, Math.min(WORLD_SIZE, Number(hash.get('y')) || 8192));
+let zoom = Number(hash.get('z')) || 8;
+
+const worldPixels = new Map();
+const chunkCanvasCache = new Map();
+
+const mipCanvas = document.createElement('canvas');
+mipCanvas.width = MIP_SIZE;
+mipCanvas.height = MIP_SIZE;
+const mipCtx = mipCanvas.getContext('2d', { alpha: false });
+mipCtx.fillStyle = '#FFFFFF';
+mipCtx.fillRect(0, 0, MIP_SIZE, MIP_SIZE);
+
+let dirtyRender = false;
+function scheduleRender() {
+  if (!dirtyRender) {
+    dirtyRender = true;
+    requestAnimationFrame(() => {
+      dirtyRender = false;
+      render();
+    });
+  }
+}
+
+function getMinZoom() {
+  return Math.max(0.02, +(Math.min(canvas.width, canvas.height) / WORLD_SIZE * 0.9).toFixed(4));
+}
+
+function clampZoom(z) {
+  return Math.max(getMinZoom(), Math.min(40, +z.toFixed(4)));
+}
+
+function formatZoom(z) {
+  return z >= 1 ? `${+z.toFixed(1)}x` : `1:${Math.round(1 / z)}`;
+}
+
+function buildPaletteUI() {
+  paletteEl.innerHTML = '';
+  PALETTE.forEach((hex, idx) => {
+    const btn = document.createElement('div');
+    btn.className = 'swatch' + (idx === selectedColor ? ' active' : '');
+    btn.style.background = hex;
+    btn.onclick = () => {
+      selectedColor = idx;
+      eraserMode = false;
+      updateAdminUI();
+      document.querySelectorAll('.swatch').forEach((el, i) => el.classList.toggle('active', i === idx));
+      scheduleRender();
+    };
+    paletteEl.appendChild(btn);
+  });
+}
+
+function updateAdminUI() {
+  if (!hasAccess) {
+    keyBtn.textContent = 'Ввести ключ';
+    keyBtn.classList.remove('ok');
+    dailyBtn.style.display = 'none';
+    eraserBtn.style.display = 'none';
+    return;
+  }
+  keyBtn.textContent = isAdmin ? 'Админ-доступ' : 'Доступ открыт';
+  keyBtn.classList.add('ok');
+  if (isAdmin) {
+    dailyBtn.style.display = 'inline-block';
+    dailyBtn.textContent = dailyCode ? `Код дня: ${dailyCode}` : 'Код дня';
+    eraserBtn.style.display = 'inline-block';
+    eraserBtn.textContent = eraserMode ? 'Ластик: ВКЛ' : 'Ластик: ВЫКЛ';
+    eraserBtn.classList.toggle('eraser-on', eraserMode);
+    hintText.textContent = eraserMode
+      ? 'РЕЖИМ ЛАСТИКА: зажми ЛКМ и выдели область для очистки'
+      : 'ЛКМ — поставить пиксель (без КД) • ПКМ / Пробел+ЛКМ — двигать • Колёсико — зум';
+  }
+}
+
+async function checkAccessKey(candidate, silent = false) {
+  if (!candidate || !sb) return false;
+  const { data, error } = await sb.rpc('verify_access', { input_key: candidate.trim() });
+  if (error) {
+    if (!silent) keyErr.textContent = 'Ошибка базы: ' + error.message;
+    return false;
+  }
+  if (!data || !data.ok) {
+    if (!silent) keyErr.textContent = 'Неверный ключ доступа';
+    hasAccess = false;
+    isAdmin = false;
+    updateAdminUI();
+    return false;
+  }
+  savedKey = candidate.trim();
+  localStorage.setItem('pixelopw_key', savedKey);
+  hasAccess = true;
+  isAdmin = Boolean(data.is_admin);
+  dailyCode = data.daily_key || '';
+  updateAdminUI();
+  updateHash();
+  return true;
+}
+
+keyBtn.onclick = () => {
+  keyErr.textContent = '';
+  keyInput.value = '';
+  keyModal.classList.remove('hidden');
+  setTimeout(() => keyInput.focus(), 30);
+};
+document.getElementById('closeModalBtn').onclick = () => keyModal.classList.add('hidden');
+document.getElementById('saveKeyBtn').onclick = async () => {
+  if (await checkAccessKey(keyInput.value, false)) {
+    keyModal.classList.add('hidden');
+  }
+};
+keyInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') document.getElementById('saveKeyBtn').click();
+  if (e.key === 'Escape') keyModal.classList.add('hidden');
+});
+
+dailyBtn.onclick = async () => {
+  if (!dailyCode) return;
+  const link = `${location.origin}${location.pathname}#x=${Math.round(camX)}&y=${Math.round(camY)}&z=${zoom}&key=${dailyCode}`;
+  try {
+    await navigator.clipboard.writeText(link);
+    dailyBtn.textContent = 'Ссылка скопирована!';
+    setTimeout(() => updateAdminUI(), 1800);
+  } catch {
+    prompt('Скопируй ссылку для друзей (код дня: ' + dailyCode + '):', link);
+  }
+};
+
+eraserBtn.onclick = () => {
+  eraserMode = !eraserMode;
+  eraseStart = null;
+  updateAdminUI();
+  scheduleRender();
+};
+
+function updateMipForCell(mx, my) {
+  const startX = mx * MIP_SCALE;
+  const startY = my * MIP_SCALE;
+  let chosen = 0;
+  for (let dy = 0; dy < MIP_SCALE; dy++) {
+    for (let dx = 0; dx < MIP_SCALE; dx++) {
+      const c = worldPixels.get(`${startX + dx},${startY + dy}`);
+      if (c && c > 0) { chosen = c; break; }
+    }
+    if (chosen > 0) break;
+  }
+  mipCtx.fillStyle = PALETTE[chosen];
+  mipCtx.fillRect(mx, my, 1, 1);
+}
+
+function getChunkCanvas(cx, cy) {
+  const key = `${cx}_${cy}`;
+  if (chunkCanvasCache.has(key)) {
+    const val = chunkCanvasCache.get(key);
+    chunkCanvasCache.delete(key);
+    chunkCanvasCache.set(key, val);
+    return val;
+  }
+
+  const startX = cx * CHUNK_SIZE;
+  const startY = cy * CHUNK_SIZE;
+  let hasAny = false;
+  const c = document.createElement('canvas');
+  c.width = CHUNK_SIZE;
+  c.height = CHUNK_SIZE;
+  const cctx = c.getContext('2d', { alpha: false });
+  cctx.fillStyle = '#FFFFFF';
+  cctx.fillRect(0, 0, CHUNK_SIZE, CHUNK_SIZE);
+
+  for (let ly = 0; ly < CHUNK_SIZE; ly++) {
+    for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+      const col = worldPixels.get(`${startX + lx},${startY + ly}`);
+      if (col && col > 0) {
+        hasAny = true;
+        cctx.fillStyle = PALETTE[col];
+        cctx.fillRect(lx, ly, 1, 1);
+      }
+    }
+  }
+
+  if (!hasAny) return null;
+  chunkCanvasCache.set(key, c);
+  if (chunkCanvasCache.size > MAX_CACHED_CHUNKS) {
+    const oldest = chunkCanvasCache.keys().next().value;
+    chunkCanvasCache.delete(oldest);
+  }
+  return c;
+}
+
+function applyLocalPixel(x, y, colorIdx) {
+  const k = `${x},${y}`;
+  if (colorIdx === 0) worldPixels.delete(k);
+  else worldPixels.set(k, colorIdx);
+
+  const cx = Math.floor(x / CHUNK_SIZE);
+  const cy = Math.floor(y / CHUNK_SIZE);
+  const c = chunkCanvasCache.get(`${cx}_${cy}`);
+  if (c) {
+    const cctx = c.getContext('2d', { alpha: false });
+    cctx.fillStyle = PALETTE[colorIdx] || '#FFFFFF';
+    cctx.fillRect(x % CHUNK_SIZE, y % CHUNK_SIZE, 1, 1);
+  }
+  updateMipForCell(Math.floor(x / MIP_SCALE), Math.floor(y / MIP_SCALE));
+  scheduleRender();
+}
+
+let hoverPixel = null;
+
+function render() {
+  ctx.fillStyle = '#5a5a5a';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.imageSmoothingEnabled = false;
+
+  const worldLeft = Math.floor(-camX * zoom + canvas.width / 2);
+  const worldTop = Math.floor(-camY * zoom + canvas.height / 2);
+  const worldPxSize = Math.ceil(WORLD_SIZE * zoom);
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(worldLeft, worldTop, worldPxSize, worldPxSize);
+
+  if (zoom < 0.25) {
+    ctx.drawImage(mipCanvas, worldLeft, worldTop, worldPxSize, worldPxSize);
+  } else {
+    const halfW = canvas.width / 2 / zoom;
+    const halfH = canvas.height / 2 / zoom;
+    const minX = Math.max(0, Math.floor((camX - halfW) / CHUNK_SIZE));
+    const maxX = Math.min(CHUNKS_PER_SIDE - 1, Math.floor((camX + halfW) / CHUNK_SIZE));
+    const minY = Math.max(0, Math.floor((camY - halfH) / CHUNK_SIZE));
+    const maxY = Math.min(CHUNKS_PER_SIDE - 1, Math.floor((camY + halfH) / CHUNK_SIZE));
+
+    for (let cy = minY; cy <= maxY; cy++) {
+      for (let cx = minX; cx <= maxX; cx++) {
+        const entry = getChunkCanvas(cx, cy);
+        if (!entry) continue;
+        const sx = Math.floor((cx * CHUNK_SIZE - camX) * zoom + canvas.width / 2);
+        const sy = Math.floor((cy * CHUNK_SIZE - camY) * zoom + canvas.height / 2);
+        const size = Math.ceil(CHUNK_SIZE * zoom);
+        ctx.drawImage(entry, sx, sy, size, size);
+      }
+    }
+  }
+
+  ctx.strokeStyle = '#222222';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(worldLeft - 1, worldTop - 1, worldPxSize + 2, worldPxSize + 2);
+
+  if (eraserMode && eraseStart && hoverPixel) {
+    const x1 = Math.min(eraseStart.x, hoverPixel.x);
+    const y1 = Math.min(eraseStart.y, hoverPixel.y);
+    const x2 = Math.max(eraseStart.x, hoverPixel.x) + 1;
+    const y2 = Math.max(eraseStart.y, hoverPixel.y) + 1;
+    const sx = Math.floor((x1 - camX) * zoom + canvas.width / 2);
+    const sy = Math.floor((y1 - camY) * zoom + canvas.height / 2);
+    const sw = Math.ceil((x2 - x1) * zoom);
+    const sh = Math.ceil((y2 - y1) * zoom);
+    ctx.fillStyle = 'rgba(239, 68, 68, 0.35)';
+    ctx.fillRect(sx, sy, sw, sh);
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(sx, sy, sw, sh);
+    return;
+  }
+
+  if (zoom >= 5 && hoverPixel && hoverPixel.x >= 0 && hoverPixel.x < WORLD_SIZE && hoverPixel.y >= 0 && hoverPixel.y < WORLD_SIZE) {
+    const px = Math.floor((hoverPixel.x - camX) * zoom + canvas.width / 2);
+    const py = Math.floor((hoverPixel.y - camY) * zoom + canvas.height / 2);
+    ctx.fillStyle = PALETTE[selectedColor];
+    ctx.globalAlpha = 0.45;
+    ctx.fillRect(px, py, zoom, zoom);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(px, py, zoom, zoom);
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(px + 1, py + 1, zoom - 2, zoom - 2);
+  }
+}
+
+function screenToWorld(clientX, clientY) {
+  return {
+    x: Math.floor((clientX - canvas.width / 2) / zoom + camX),
+    y: Math.floor((clientY - canvas.height / 2) / zoom + camY)
+  };
+}
+
+let hashTimer = null;
+function updateHash() {
+  clearTimeout(hashTimer);
+  hashTimer = setTimeout(() => {
+    const keyPart = hasAccess && !isAdmin && savedKey ? `&key=${savedKey}` : '';
+    history.replaceState(null, '', `#x=${Math.round(camX)}&y=${Math.round(camY)}&z=${zoom}${keyPart}`);
+  }, 250);
+}
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  zoom = clampZoom(zoom);
+  zoomEl.textContent = `Зум: ${formatZoom(zoom)}`;
+  scheduleRender();
+}
+window.addEventListener('resize', resize);
+
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const before = screenToWorld(e.clientX, e.clientY);
+  const factor = e.deltaY < 0 ? 1.45 : 1 / 1.45;
+  zoom = clampZoom(zoom * factor);
+  camX = Math.max(0, Math.min(WORLD_SIZE, before.x - (e.clientX - canvas.width / 2) / zoom));
+  camY = Math.max(0, Math.min(WORLD_SIZE, before.y - (e.clientY - canvas.height / 2) / zoom));
+  zoomEl.textContent = `Зум: ${formatZoom(zoom)}`;
+  updateHash();
+  scheduleRender();
+}, { passive: false });
+
+let isDragging = false, dragStart = { x: 0, y: 0 }, spaceDown = false;
+window.addEventListener('keydown', (e) => { if (e.code === 'Space') spaceDown = true; });
+window.addEventListener('keyup', (e) => { if (e.code === 'Space') spaceDown = false; });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+canvas.addEventListener('mousedown', async (e) => {
+  if (e.button === 2 || e.button === 1 || (e.button === 0 && spaceDown)) {
+    isDragging = true;
+    dragStart = { x: e.clientX, y: e.clientY };
+    canvas.style.cursor = 'grabbing';
+    return;
+  }
+
+  if (e.button !== 0) return;
+  if (!hasAccess) {
+    keyBtn.click();
+    return;
+  }
+
+  const pos = screenToWorld(e.clientX, e.clientY);
+  if (pos.x < 0 || pos.x >= WORLD_SIZE || pos.y < 0 || pos.y >= WORLD_SIZE) return;
+
+  if (isAdmin && eraserMode) {
+    eraseStart = pos;
+    scheduleRender();
+    return;
+  }
+
+  if (!isAdmin && Date.now() < cooldownUntil) return;
+  if (!isAdmin) cooldownUntil = Date.now() + COOLDOWN_MS;
+
+  applyLocalPixel(pos.x, pos.y, selectedColor);
+
+  const { data } = await sb.rpc('place_pixel', {
+    px: pos.x,
+    py: pos.y,
+    pcolor: selectedColor,
+    input_key: savedKey,
+    pclient_id: clientId
+  });
+
+  if (data && !data.ok) {
+    if (data.error === 'invalid_key') {
+      hasAccess = false;
+      updateAdminUI();
+      keyBtn.click();
+    } else if (data.error === 'cooldown') {
+      cooldownUntil = Date.now() + COOLDOWN_MS;
+    }
+  }
+});
+
+window.addEventListener('mousemove', (e) => {
+  if (isDragging) {
+    camX = Math.max(0, Math.min(WORLD_SIZE, camX - (e.clientX - dragStart.x) / zoom));
+    camY = Math.max(0, Math.min(WORLD_SIZE, camY - (e.clientY - dragStart.y) / zoom));
+    dragStart = { x: e.clientX, y: e.clientY };
+    updateHash();
+  }
+  hoverPixel = screenToWorld(e.clientX, e.clientY);
+  coordsEl.textContent = `X: ${hoverPixel.x}, Y: ${hoverPixel.y}`;
+  scheduleRender();
+});
+
+window.addEventListener('mouseup', async () => {
+  if (isDragging) {
+    isDragging = false;
+    canvas.style.cursor = 'crosshair';
+  }
+  if (isAdmin && eraserMode && eraseStart && hoverPixel) {
+    const x1 = Math.max(0, Math.min(WORLD_SIZE - 1, eraseStart.x));
+    const y1 = Math.max(0, Math.min(WORLD_SIZE - 1, eraseStart.y));
+    const x2 = Math.max(0, Math.min(WORLD_SIZE - 1, hoverPixel.x));
+    const y2 = Math.max(0, Math.min(WORLD_SIZE - 1, hoverPixel.y));
+    eraseStart = null;
+    scheduleRender();
+
+    const minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
+    const minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        worldPixels.delete(`${x},${y}`);
+      }
+    }
+    chunkCanvasCache.clear();
+    mipCtx.fillStyle = '#FFFFFF';
+    mipCtx.fillRect(0, 0, MIP_SIZE, MIP_SIZE);
+    const touchedMips = new Set();
+    for (const [key] of worldPixels) {
+      const [px, py] = key.split(',').map(Number);
+      touchedMips.add(`${Math.floor(px / MIP_SCALE)},${Math.floor(py / MIP_SCALE)}`);
+    }
+    for (const mk of touchedMips) {
+      const [mx, my] = mk.split(',').map(Number);
+      updateMipForCell(mx, my);
+    }
+    scheduleRender();
+
+    await sb.rpc('admin_clear_area', { x1, y1, x2, y2, input_key: savedKey });
+  }
+});
+
+let ready = false;
+setInterval(() => {
+  if (!ready) return;
+  if (isAdmin) {
+    timerEl.textContent = 'Без КД';
+    timerEl.classList.remove('wait');
+    return;
+  }
+  const left = cooldownUntil - Date.now();
+  if (left > 0) {
+    timerEl.textContent = `КД: ${(left / 1000).toFixed(1)}с`;
+    timerEl.classList.add('wait');
+  } else {
+    timerEl.textContent = 'Готов!';
+    timerEl.classList.remove('wait');
+  }
+}, 100);
+
+async function initWorld() {
+  buildPaletteUI();
+  resize();
+
+  await new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = SDK_SRC;
+    s.onload = resolve;
+    s.onerror = reject;
+    document.head.appendChild(s);
+  });
+
+  sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+  if (savedKey) {
+    await checkAccessKey(savedKey, true);
+  }
+
+  let from = 0;
+  const pageSize = 1000;
+  while (true) {
+    const { data, error } = await sb
+      .from('pixels')
+      .select('x,y,color')
+      .range(from, from + pageSize - 1);
+
+    if (error || !data || data.length === 0) break;
+    for (const row of data) {
+      if (row.color > 0) worldPixels.set(`${row.x},${row.y}`, row.color);
+    }
+    if (data.length < pageSize) break;
+    from += pageSize;
+  }
+
+  const touchedMips = new Set();
+  for (const [key] of worldPixels) {
+    const [px, py] = key.split(',').map(Number);
+    touchedMips.add(`${Math.floor(px / MIP_SCALE)},${Math.floor(py / MIP_SCALE)}`);
+  }
+  for (const mk of touchedMips) {
+    const [mx, my] = mk.split(',').map(Number);
+    updateMipForCell(mx, my);
+  }
+
+  sb.channel('pixels-live')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'pixels' }, (payload) => {
+      if (payload.eventType === 'DELETE' && payload.old) {
+        applyLocalPixel(payload.old.x, payload.old.y, 0);
+      } else if (payload.new) {
+        applyLocalPixel(payload.new.x, payload.new.y, payload.new.color);
+      }
+    })
+    .subscribe();
+
+  ready = true;
+  scheduleRender();
+}
+
+initWorld();
+</script>
+</body>
+</html>
